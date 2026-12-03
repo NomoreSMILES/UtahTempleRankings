@@ -261,8 +261,16 @@
                     savedPhotoUrls.push(url);
                     const figure = document.createElement('figure');
                     figure.className = 'saved-photo';
-                    figure.innerHTML = `<img src="${url}" alt="${photo.name.replaceAll('"', '&quot;')}"><button class="delete-photo" type="button" aria-label="Delete ${photo.name.replaceAll('"', '&quot;')}">×</button>`;
-                    figure.querySelector('button').addEventListener('click', async () => { await removePhoto(photo.id); setPhotoMessage('Photo removed from this browser.'); renderPhotos(); });
+                    const image = document.createElement('img');
+                    image.src = url;
+                    image.alt = photo.name;
+                    const deleteButton = document.createElement('button');
+                    deleteButton.className = 'delete-photo';
+                    deleteButton.type = 'button';
+                    deleteButton.setAttribute('aria-label', `Delete ${photo.name}`);
+                    deleteButton.textContent = '×';
+                    deleteButton.addEventListener('click', async () => { await removePhoto(photo.id); setPhotoMessage('Photo removed from this browser.'); renderPhotos(); });
+                    figure.append(image, deleteButton);
                     gallery.appendChild(figure);
                 });
             } catch (error) {
@@ -296,7 +304,12 @@
         });
 
         window.addEventListener('storage', (event) => { if (event.key === rankingStorageKey) refreshMarkerStyles(); });
-        document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshMarkerStyles(); });
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) {
+                refreshMarkerStyles();
+                renderPhotos();
+            }
+        });
 
         refreshMarkerStyles();
         renderPhotos();

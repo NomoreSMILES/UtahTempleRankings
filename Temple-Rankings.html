@@ -133,6 +133,39 @@
 
         button:hover { background: var(--accent-dark); }
 
+        .backup-actions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: .65rem;
+        }
+
+        .backup-actions button,
+        .backup-download {
+            min-height: 44px;
+        }
+
+        .backup-actions button:disabled {
+            opacity: .6;
+            cursor: wait;
+        }
+
+        .backup-download {
+            display: inline-flex;
+            align-items: center;
+            margin-top: .65rem;
+            font-weight: 700;
+        }
+
+        .backup-download[hidden] { display: none; }
+
+        .backup-status {
+            margin: 0;
+            color: var(--ink);
+            line-height: 1.5;
+        }
+
+        .backup-status:not(:empty) { margin-top: .65rem; }
+
         .summary {
             margin: 1rem 0;
             color: var(--muted);
@@ -672,7 +705,19 @@
                 </label>
                 <button id="resetRatings" type="button">Reset saved ratings</button>
             </div>
-            <p class="preference-note golden">Ratings are saved in this browser. The score values can also be edited directly in the <code>temples</code> array in <code>script.js</code>.</p>
+            <p class="preference-note golden">Ratings are saved automatically in this browser.</p>
+        </section>
+
+        <section class="panel" aria-labelledby="backup-heading">
+            <h2 id="backup-heading">Backup and restore</h2>
+            <p class="formula-note">Export your scores, notes, favorites, visit-again ratings, and journal photos to one JSON file. Import it here to restore them on this device or another one.</p>
+            <div class="backup-actions">
+                <button id="exportBackup" type="button">Export backup</button>
+                <button id="importBackup" type="button">Import backup</button>
+                <input id="backupFile" type="file" accept=".json,application/json" hidden>
+            </div>
+            <a id="downloadBackup" class="backup-download" download hidden>Download JSON backup</a>
+            <p id="backupStatus" class="backup-status" role="status"></p>
         </section>
 
         <p id="rankingSummary" class="summary" aria-live="polite"></p>

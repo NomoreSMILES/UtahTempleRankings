@@ -36,6 +36,9 @@ const SORT_OPTIONS = [
 const STORAGE_KEY = "utah-temple-ranking-ratings-v1";
 const PHOTO_DB_NAME = "utah-temple-photo-journal";
 const PHOTO_STORE_NAME = "photos";
+const BACKUP_FORMAT = "utah-temple-rankings";
+const BACKUP_VERSION = 1;
+const MAX_JOURNAL_PHOTO_BYTES = 8 * 1024 * 1024;
 
 // The first three entries preserve the sequence already started in the HTML.
 // All other Utah temples are included below. The initial scores are 0 so the
@@ -499,6 +502,9 @@ function openPhotoDb() {
         };
         request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(request.error || new Error("Could not open local photo storage."));
+    }).catch((error) => {
+        photoDbPromise = null;
+        throw error;
     });
 
     return photoDbPromise;
@@ -507,8 +513,8 @@ function openPhotoDb() {
 async function getJournalPhotos(templeId) {
     const database = await openPhotoDb();
     return new Promise((resolve, reject) => {
-        const request = database.transaction(PHOTO_STORE_NAME, "readonly")
-            .objectStore(PHOTO_STORE_NAME).index("templeId").getAll(templeId);
+        const store = database.transaction(PHOTO_STORE_NAME, "readonly").objectStore(PHOTO_STORE_NAME);
+        const request = templeId === undefined ? store.getAll() : store.index("templeId").getAll(templeId);
         request.onsuccess = () => resolve(request.result.sort((a, b) => b.createdAt - a.createdAt));
         request.onerror = () => reject(request.error || new Error("Could not load journal photos."));
     });
@@ -673,17 +679,20 @@ function render() {
     document.getElementById("rankingSummary").textContent = `Showing ${temples.length} Utah temples · Sorted by ${label} · Scores are out of 10`;
 }
 
-function saveRatings() {
-    const saved = {};
-    temples.forEach((temple) => {
-        saved[temple.id] = {
+function getRatings() {
+    return Object.fromEntries(temples.map((temple) => [
+        temple.id,
+        {
             scores: temple.scores,
             notes: temple.notes,
             favorite: temple.favorite,
             visitAgain: temple.visitAgain
-        };
-    });
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
+        }
+    ]));
+}
+
+function saveRatings() {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(getRatings()));
 }
 
 let saveRatingsTimer = null;
@@ -713,6 +722,228 @@ function loadRatings() {
         });
     } catch (error) {
         console.warn("Saved temple ratings could not be loaded.", error);
+    }
+}
+
+function isBackupRecord(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isBackupScore(value) {
+    return value === null || (typeof value === "number" && clampScore(value) === value);
+}
+
+function parseBackup(text) {
+    let backup;
+    try {
+        backup = JSON.parse(text);
+    } catch {
+        throw new Error("This file is not valid JSON.");
+    }
+
+    if (!isBackupRecord(backup) || backup.format !== BACKUP_FORMAT) {
+        throw new Error("Choose a Utah Temple Rankings backup file.");
+    }
+    if (backup.version !== BACKUP_VERSION) {
+        throw new Error("This backup version is not supported.");
+    }
+    if (!isBackupRecord(backup.rankings) || !Array.isArray(backup.photos)) {
+        throw new Error("The backup must contain rankings and a journal photo list.");
+    }
+
+    const templeIds = new Set(temples.map((temple) => temple.id));
+    const categories = Object.keys(WEIGHTS);
+    const rankings = Object.fromEntries(Object.entries(backup.rankings).map(([templeId, rating]) => {
+        if (!templeIds.has(templeId) || !isBackupRecord(rating) ||
+            !isBackupRecord(rating.scores) || !isBackupRecord(rating.notes) ||
+            typeof rating.favorite !== "boolean" || !isBackupScore(rating.visitAgain) ||
+            !categories.every((category) => isBackupScore(rating.scores[category]) &&
+                typeof rating.notes[category] === "string")) {
+            throw new Error("The backup contains an invalid temple ranking.");
+        }
+
+        return [templeId, {
+            scores: Object.fromEntries(categories.map((category) => [category, rating.scores[category]])),
+            notes: Object.fromEntries(categories.map((category) => [category, rating.notes[category]])),
+            favorite: rating.favorite,
+            visitAgain: rating.visitAgain
+        }];
+    }));
+
+    const photoIds = new Set();
+    const photos = backup.photos.map((photo) => {
+        if (!isBackupRecord(photo)) throw new Error("The backup contains an invalid journal photo.");
+
+        const { id, templeId, name, type, createdAt, data } = photo;
+        if (typeof id !== "string" || !id || photoIds.has(id) || !templeIds.has(templeId) ||
+            typeof name !== "string" || typeof type !== "string" || !/^image\/[a-z0-9][a-z0-9.+_-]*$/i.test(type) ||
+            !Number.isSafeInteger(createdAt) || createdAt < 0 || typeof data !== "string" ||
+            data.length > Math.ceil(MAX_JOURNAL_PHOTO_BYTES / 3) * 4) {
+            throw new Error("The backup contains an invalid journal photo.");
+        }
+
+        let binary;
+        try {
+            binary = atob(data);
+        } catch {
+            throw new Error("The backup contains unreadable journal photo data.");
+        }
+        if (binary.length > MAX_JOURNAL_PHOTO_BYTES) {
+            throw new Error("The backup contains a journal photo larger than 8 MB.");
+        }
+
+        const bytes = new Uint8Array(binary.length);
+        for (let index = 0; index < binary.length; index += 1) {
+            bytes[index] = binary.charCodeAt(index);
+        }
+        photoIds.add(id);
+        return { id, templeId, name, type, createdAt, blob: new Blob([bytes], { type }) };
+    });
+
+    return { rankings, photos };
+}
+
+function readPhotoBase64(blob) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(",") + 1));
+        reader.onerror = () => reject(new Error("A journal photo could not be read."));
+        reader.readAsDataURL(blob);
+    });
+}
+
+async function mergeJournalPhotos(photos) {
+    if (!photos.length) return 0;
+
+    const database = await openPhotoDb();
+    return new Promise((resolve, reject) => {
+        const transaction = database.transaction(PHOTO_STORE_NAME, "readwrite");
+        const store = transaction.objectStore(PHOTO_STORE_NAME);
+        let added = 0;
+        transaction.oncomplete = () => resolve(added);
+        transaction.onabort = () => reject(transaction.error || new Error("Photo storage was interrupted."));
+
+        // Check IDs and add photos in one transaction so parallel imports cannot overwrite each other.
+        const request = store.getAllKeys();
+        request.onsuccess = () => {
+            const existingIds = new Set(request.result);
+            for (const photo of photos) {
+                if (existingIds.has(photo.id)) continue;
+                store.add(photo);
+                added += 1;
+            }
+        };
+    });
+}
+
+function setBackupStatus(message) {
+    document.getElementById("backupStatus").textContent = message;
+}
+
+function setBackupBusy(busy) {
+    document.getElementById("exportBackup").disabled = busy;
+    document.getElementById("importBackup").disabled = busy;
+}
+
+function clearBackupDownload() {
+    const download = document.getElementById("downloadBackup");
+    const url = download.getAttribute("href");
+    if (url) URL.revokeObjectURL(url);
+    download.removeAttribute("href");
+    download.hidden = true;
+}
+
+async function exportBackup() {
+    setBackupBusy(true);
+    clearBackupDownload();
+    setBackupStatus("Preparing your backup…");
+    try {
+        const header = JSON.stringify({
+            format: BACKUP_FORMAT,
+            version: BACKUP_VERSION,
+            rankings: getRatings()
+        });
+        const photos = await getJournalPhotos();
+        const parts = [header.slice(0, -1), ',"photos":['];
+        for (const [index, { id, templeId, name, type, createdAt, blob }] of photos.entries()) {
+            const data = await readPhotoBase64(blob);
+            if (index) parts.push(",");
+            parts.push(JSON.stringify({ id, templeId, name, type, createdAt, data }));
+        }
+        parts.push("]}");
+
+        const download = document.getElementById("downloadBackup");
+        download.href = URL.createObjectURL(new Blob(parts, { type: "application/json" }));
+        download.download = `utah-temple-rankings-backup-${new Date().toISOString().slice(0, 10)}.json`;
+        download.hidden = false;
+        setBackupStatus("Your backup is ready. Select Download JSON backup to save it.");
+        download.focus();
+    } catch (error) {
+        setBackupStatus("Could not export a complete backup. Check that this browser allows local photo storage and try again.");
+        console.warn("Backup export failed.", error);
+    } finally {
+        setBackupBusy(false);
+    }
+}
+
+async function importBackup(event) {
+    const input = event.currentTarget;
+    const file = input.files[0];
+    input.value = "";
+    if (!file) return;
+
+    setBackupBusy(true);
+    setBackupStatus("Checking your backup…");
+    try {
+        let backup;
+        try {
+            backup = parseBackup(await file.text());
+        } catch (error) {
+            setBackupStatus(error.message || "Could not read the backup file.");
+            return;
+        }
+
+        const hasRankings = Object.keys(backup.rankings).length > 0;
+        if (hasRankings && !window.confirm(
+            "Replace your scores, notes, favorites, and visit-again ratings for the temples in this backup? Existing journal photos will be kept."
+        )) {
+            setBackupStatus("Import canceled.");
+            return;
+        }
+
+        const previousRatings = JSON.stringify(getRatings());
+        const previousStorage = hasRankings ? localStorage.getItem(STORAGE_KEY) : null;
+        setBackupStatus("Restoring your backup…");
+        const added = await mergeJournalPhotos(backup.photos);
+        const photoSummary = `${added} journal ${added === 1 ? "photo" : "photos"} added.`;
+        if (hasRankings) {
+            try {
+                const currentStorage = localStorage.getItem(STORAGE_KEY);
+                if (JSON.stringify(getRatings()) !== previousRatings ||
+                    (currentStorage !== previousStorage && currentStorage !== previousRatings)) {
+                    setBackupStatus(`Current ratings changed during import. ${photoSummary} Import again to restore the ratings.`);
+                    return;
+                }
+                const ratings = { ...getRatings(), ...backup.rankings };
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(ratings));
+            } catch (error) {
+                setBackupStatus(`Could not save the imported ratings. ${photoSummary} Check browser storage and try again.`);
+                console.warn("Backup ratings could not be saved.", error);
+                return;
+            }
+            window.clearTimeout(saveRatingsTimer);
+            loadRatings();
+            render();
+        }
+
+        if (activeTempleId) openTempleModal(activeTempleId);
+        clearBackupDownload();
+        setBackupStatus(`Backup imported. ${photoSummary} ${backup.photos.length - added} already saved.`);
+    } catch (error) {
+        setBackupStatus("Could not restore the backup. Check that this browser allows local storage and has space for your photos.");
+        console.warn("Backup import failed.", error);
+    } finally {
+        setBackupBusy(false);
     }
 }
 
@@ -798,6 +1029,10 @@ function initialize() {
         if (event.key === "Escape" && activeTempleId) closeTempleModal();
     });
     document.getElementById("resetRatings").addEventListener("click", resetRatings);
+    document.getElementById("exportBackup").addEventListener("click", exportBackup);
+    const backupFile = document.getElementById("backupFile");
+    document.getElementById("importBackup").addEventListener("click", () => backupFile.click());
+    backupFile.addEventListener("change", importBackup);
     render();
 }
 
